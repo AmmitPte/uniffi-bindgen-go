@@ -1,0 +1,137 @@
+name: Release binaries
+
+# Builds prebuilt `uniffi-bindgen-go` binaries and attaches them to the GitHub
+# release for a tag, so they can be installed without compiling from source
+# (e.g. mise's `github:` backend). Asset names follow
+# `uniffi-bindgen-go-<rust target triple>.tar.gz`, with the binary at the root
+# of the archive, plus a `SHA256SUMS` file covering every archive.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v0.8.0+v0.32.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The tag to build: the dispatch input, or the pushed tag.
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest GitHub-hosted x64 Ubuntu image still offered (glibc 2.35),
+          # so the binary also runs on systems with an older glibc than
+          # ubuntu-latest's. Move it forward when GitHub retires 22.04.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install the Rust toolchain
+        # Uses the toolchain the checked-out tag pins in rust-toolchain.toml;
+        # falls back to stable if the tag pins none.
+        run: |
+          if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+            rustup toolchain install --profile minimal
+          else
+            echo "No pinned toolchain at $TAG; using stable"
+            rustup toolchain install stable --profile minimal
+            rustup override set stable
+          fi
+          rustc --version --verbose
+          cargo --version
+
+      - name: Build
+        run: >-
+          cargo build --release --locked
+          --package uniffi-bindgen-go --bin uniffi-bindgen-go
+          --target "${{ matrix.target }}"
+
+      - name: Smoke test
+        run: |
+          bin="target/${{ matrix.target }}/release/uniffi-bindgen-go"
+          "$bin" --version
+          "$bin" --help
+
+      - name: Package
+        run: |
+          archive="uniffi-bindgen-go-${{ matrix.target }}.tar.gz"
+          mkdir -p dist
+          # COPYFILE_DISABLE keeps macOS tar from adding ._* metadata files.
+          COPYFILE_DISABLE=1 tar -C "target/${{ matrix.target }}/release" \
+            -czf "dist/$archive" uniffi-bindgen-go
+          tar -tzvf "dist/$archive"
+          ls -l "dist/$archive"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uniffi-bindgen-go-${{ matrix.target }}
+          path: dist/uniffi-bindgen-go-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release and upload assets
+      id-token: write # build provenance attestation
+      attestations: write # build provenance attestation
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: uniffi-bindgen-go-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum uniffi-bindgen-go-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/uniffi-bindgen-go-*.tar.gz
+
+      - name: Create release if missing and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" \
+              --notes "Prebuilt \`uniffi-bindgen-go\` binaries for \`$TAG\`."
+          fi
+          gh release upload "$TAG" --clobber \
+            dist/uniffi-bindgen-go-*.tar.gz dist/SHA256SUMS
+          gh release view "$TAG"
