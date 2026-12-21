@@ -15,6 +15,18 @@ on:
         description: "Existing tag to build and publish (e.g. v0.8.0+v0.32.2)"
         required: true
         type: string
+      macos_runner:
+        description: >-
+          Runner for the aarch64-apple-darwin build. Pick an Intel runner to
+          cross-compile when arm64 macOS runners are short on capacity.
+        required: false
+        default: macos-latest
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-26-intel
+          - macos-15-intel
 
 permissions:
   contents: read
@@ -42,8 +54,10 @@ jobs:
           # ubuntu-latest's. Move it forward when GitHub retires 22.04.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
+          # arm64 by default; a manual run can pick an Intel runner, which
+          # cross-compiles (see the macos_runner input).
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: ${{ inputs.macos_runner || 'macos-latest' }}
     steps:
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,6 +76,8 @@ jobs:
             rustup toolchain install stable --profile minimal
             rustup override set stable
           fi
+          # No-op on a native build; needed when cross-compiling.
+          rustup target add "${{ matrix.target }}"
           rustc --version --verbose
           cargo --version
 
@@ -74,8 +90,20 @@ jobs:
       - name: Smoke test
         run: |
           bin="target/${{ matrix.target }}/release/uniffi-bindgen-go"
-          "$bin" --version
-          "$bin" --help
+          file "$bin"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$host" = "${{ matrix.target }}" ]; then
+            "$bin" --version
+            "$bin" --help
+          else
+            # A cross-compiled binary can't run here: check its architecture
+            # instead, and flag that it wasn't executed.
+            case "${{ matrix.target }}" in
+              aarch64-apple-darwin) lipo -archs "$bin" | grep -qx arm64 ;;
+              *) echo "No architecture check for ${{ matrix.target }}"; exit 1 ;;
+            esac
+            echo "::warning::${{ matrix.target }} was cross-compiled on $host; checked its architecture but did not run it."
+          fi
 
       - name: Package
         run: |
